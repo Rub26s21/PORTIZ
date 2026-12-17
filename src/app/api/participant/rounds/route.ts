@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireParticipant, isAuthError } from '@/lib/auth-helpers';
 import { supabaseAdmin } from '@/lib/supabase/server';
+import { syncScheduledRounds } from '@/lib/round-scheduler';
 
 export async function GET(req: NextRequest) {
+  // Enforce scheduled start_time / end_time transitions before listing active rounds
+  await syncScheduledRounds();
+
   // 1. Get all active rounds from database
   const { data: rounds, error: roundsError } = await supabaseAdmin
     .from('rounds')

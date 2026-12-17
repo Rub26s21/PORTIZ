@@ -22,7 +22,16 @@ export async function GET(
     return NextResponse.json({ error: 'Round not found' }, { status: 404 });
   }
 
-  return NextResponse.json({ round });
+  const [{ count: questionsCount }, { count: attemptsCount }] = await Promise.all([
+    supabaseAdmin.from('questions').select('*', { count: 'exact', head: true }).eq('round_id', id),
+    supabaseAdmin.from('attempts').select('*', { count: 'exact', head: true }).eq('round_id', id),
+  ]);
+
+  return NextResponse.json({
+    round,
+    questionsCount: questionsCount || 0,
+    attemptsCount: attemptsCount || 0,
+  });
 }
 
 export async function PUT(

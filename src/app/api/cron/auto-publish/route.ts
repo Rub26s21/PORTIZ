@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { supabaseAdmin } from '@/lib/supabase/server';
+import { syncScheduledRounds } from '@/lib/round-scheduler';
 
 export async function GET(req: NextRequest) {
   try {
@@ -10,45 +10,13 @@ export async function GET(req: NextRequest) {
     }
 
     const now = new Date().toISOString();
-
-    // Find all scheduled test drafts whose start_time has arrived
-    const { data: dueRounds, error: fetchErr } = await supabaseAdmin
-      .from('rounds')
-      .select('id, title, start_time, status')
-      .in('status', ['draft', 'scheduled'])
-      .lte('start_time', now);
-
-    if (fetchErr) {
-      return NextResponse.json({ error: fetchErr.message }, { status: 500 });
-    }
-
-    if (!dueRounds || dueRounds.length === 0) {
-      return NextResponse.json({
-        success: true,
-        message: 'No scheduled tests due for live publishing at this time.',
-        timestamp: now,
-      });
-    }
-
-    const dueIds = dueRounds.map((r) => r.id);
-
-    // Transition all due tests to 'live' status
-    const { error: updateErr } = await supabaseAdmin
-      .from('rounds')
-      .update({
-        status: 'live',
-        started_at: now,
-      })
-      .in('id', dueIds);
-
-    if (updateErr) {
-      return NextResponse.json({ error: updateErr.message }, { status: 500 });
-    }
+    const { autoStartedIds, autoClosedIds } = await syncScheduledRounds();
 
     return NextResponse.json({
       success: true,
-      message: `🎉 Auto-published ${dueRounds.length} scheduled test(s) live!`,
-      published_tests: dueRounds,
+      message: `Synced scheduled rounds: ${autoStartedIds.length} started, ${autoClosedIds.length} closed.`,
+      auto_started_ids: autoStartedIds,
+      auto_closed_ids: autoClosedIds,
       timestamp: now,
     });
   } catch (err: any) {

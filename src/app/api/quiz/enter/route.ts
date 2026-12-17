@@ -3,6 +3,7 @@ import { supabaseAdmin } from '@/lib/supabase/server';
 import { MASTER_QUESTION_POOL } from '@/lib/question-seed';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limiter';
 import { validateStudentSection } from '@/data/studentRoster';
+import { syncScheduledRounds } from '@/lib/round-scheduler';
 
 function shuffleArray<T>(array: T[]): T[] {
   const arr = [...array];
@@ -55,6 +56,9 @@ export async function POST(req: NextRequest) {
         { status: 403 }
       );
     }
+
+    // Enforce scheduled start/end transitions in real time
+    await syncScheduledRounds();
 
     // 1. Fetch active/live/published round
     let roundIdToUse = round_id;

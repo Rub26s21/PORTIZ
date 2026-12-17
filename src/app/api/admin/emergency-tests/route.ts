@@ -2,7 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin, isAuthError } from '@/lib/auth-helpers';
 import { supabaseAdmin } from '@/lib/supabase/server';
 import { formatImageUrl } from '@/lib/utils';
-import { evaluateAnswerDetailed } from '@/lib/answer-evaluator';
+import {
+  syncScheduledRounds,
+  finalizeInProgressAttemptsForRound,
+} from '@/lib/round-scheduler';
 
 const EMERGENCY_MARKER = '[EMERGENCY_TEST]';
 
@@ -30,7 +33,18 @@ function extractEmergencyMeta(description?: string | null): {
   };
 }
 
-// ── GET: List all Emergency Tests with live counts & results metadata ──
+function buildEmergencyDescription(subject: string, section: string, cleanNotes: string): string {
+  return [
+    EMERGENCY_MARKER,
+    `[SUBJECT:${subject}]`,
+    `[SECTION:${section}]`,
+    cleanNotes,
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+// ── GET: Sync schedules & list all Emergency Tests with full metadata & stats ──
 export async function GET(req: NextRequest) {
   const auth = await requireAdmin(req);
   if (isAuthError(auth)) {
@@ -38,6 +52,9 @@ export async function GET(req: NextRequest) {
   }
 
   try {
+    // Enforce scheduled start_time / end_time automatically on every fetch
+    await syncScheduledRounds();
+
     const { data: rounds, error } = await supabaseAdmin
       .from('rounds')
       .select('*, questions(count)')
@@ -54,23 +71,39 @@ export async function GET(req: NextRequest) {
     });
 
     const roundIds = emergencyRounds.map((r) => r.id);
-    const attemptStats: Record<string, { total: number; submitted: number; inProgress: number; disqualified: number }> = {};
+    const attemptStats: Record<
+      string,
+      {
+        total: number;
+        submitted: number;
+        inProgress: number;
+        disqualified: number;
+        scores: number[];
+      }
+    > = {};
 
     if (roundIds.length > 0) {
       const { data: attempts } = await supabaseAdmin
         .from('attempts')
-        .select('round_id, status, disqualified')
+        .select('round_id, status, disqualified, score')
         .in('round_id', roundIds);
 
       (attempts || []).forEach((a) => {
         if (!attemptStats[a.round_id]) {
-          attemptStats[a.round_id] = { total: 0, submitted: 0, inProgress: 0, disqualified: 0 };
+          attemptStats[a.round_id] = {
+            total: 0,
+            submitted: 0,
+            inProgress: 0,
+            disqualified: 0,
+            scores: [],
+          };
         }
         attemptStats[a.round_id].total += 1;
         if (a.disqualified || a.status === 'disqualified') {
           attemptStats[a.round_id].disqualified += 1;
         } else if (a.status === 'submitted') {
           attemptStats[a.round_id].submitted += 1;
+          attemptStats[a.round_id].scores.push(Number(a.score || 0));
         } else if (a.status === 'in_progress') {
           attemptStats[a.round_id].inProgress += 1;
         }
@@ -80,7 +113,18 @@ export async function GET(req: NextRequest) {
     const formatted = emergencyRounds.map((r) => {
       const meta = extractEmergencyMeta(r.description);
       const qCount = (r.questions as any)?.[0]?.count ?? 0;
-      const stats = attemptStats[r.id] || { total: 0, submitted: 0, inProgress: 0, disqualified: 0 };
+      const stats = attemptStats[r.id] || {
+        total: 0,
+        submitted: 0,
+        inProgress: 0,
+        disqualified: 0,
+        scores: [],
+      };
+      const avgScore =
+        stats.scores.length > 0
+          ? Math.round((stats.scores.reduce((a, b) => a + b, 0) / stats.scores.length) * 10) / 10
+          : 0;
+      const highestScore = stats.scores.length > 0 ? Math.max(...stats.scores) : 0;
 
       return {
         id: r.id,
@@ -96,6 +140,7 @@ export async function GET(req: NextRequest) {
         started_at: r.started_at,
         ended_at: r.ended_at,
         show_results: r.show_results,
+        show_leaderboard: r.show_leaderboard,
         randomize_questions: r.randomize_questions,
         randomize_options: r.randomize_options,
         created_at: r.created_at,
@@ -104,6 +149,8 @@ export async function GET(req: NextRequest) {
         submitted_count: stats.submitted,
         in_progress_count: stats.inProgress,
         disqualified_count: stats.disqualified,
+        avg_score: avgScore,
+        highest_score: highestScore,
       };
     });
 
@@ -131,6 +178,7 @@ export async function POST(req: NextRequest) {
       target_section = 'ALL',
       duration_minutes = 45,
       start_time = null,
+      end_time = null,
       activate_now = false,
       randomize_questions = true,
       randomize_options = true,
@@ -150,13 +198,14 @@ export async function POST(req: NextRequest) {
     const cleanSubject = String(subject_name || 'Custom Subject').trim();
     const baseTitle = String(title || `Emergency Test — ${cleanSubject}`).trim();
 
-    // Ensure section routing works cleanly if restricted to one section (A/B/C/D)
     let finalTitle = baseTitle;
-    if (['A', 'B', 'C', 'D'].includes(cleanSection) && !finalTitle.toUpperCase().includes(`SECTION ${cleanSection}`)) {
+    if (
+      ['A', 'B', 'C', 'D'].includes(cleanSection) &&
+      !finalTitle.toUpperCase().includes(`SECTION ${cleanSection}`)
+    ) {
       finalTitle = `${finalTitle} — Section ${cleanSection}`;
     }
 
-    // Pick next available round_number >= 1001 so it never collides with Demo (0) or Scheduled Tests (1..128)
     const { data: maxRoundRow } = await supabaseAdmin
       .from('rounds')
       .select('round_number')
@@ -168,16 +217,37 @@ export async function POST(req: NextRequest) {
 
     const now = new Date();
     const durationNum = Math.max(1, Number(duration_minutes) || 45);
-    const startIso = activate_now
-      ? now.toISOString()
-      : start_time
-      ? new Date(start_time).toISOString()
-      : null;
-    const endIso = activate_now
-      ? new Date(now.getTime() + durationNum * 60 * 1000).toISOString()
-      : null;
 
-    // If activating immediately, deactivate any currently live rounds so students route straight here
+    let startIso: string | null = null;
+    let endIso: string | null = null;
+
+    if (activate_now) {
+      startIso = now.toISOString();
+      const parsedEnd = end_time ? new Date(end_time) : null;
+      if (parsedEnd && !isNaN(parsedEnd.getTime()) && parsedEnd.getTime() > now.getTime()) {
+        endIso = parsedEnd.toISOString();
+      } else {
+        endIso = new Date(now.getTime() + durationNum * 60 * 1000).toISOString();
+      }
+    } else {
+      const parsedStart = start_time ? new Date(start_time) : null;
+      const parsedEnd = end_time ? new Date(end_time) : null;
+      startIso = parsedStart && !isNaN(parsedStart.getTime()) ? parsedStart.toISOString() : null;
+
+      if (parsedEnd && !isNaN(parsedEnd.getTime())) {
+        if (startIso && parsedEnd.getTime() <= new Date(startIso).getTime()) {
+          return NextResponse.json(
+            { error: 'Scheduled End Time must be later than Scheduled Start Time.' },
+            { status: 400 }
+          );
+        }
+        endIso = parsedEnd.toISOString();
+      } else if (startIso) {
+        endIso = new Date(new Date(startIso).getTime() + durationNum * 60 * 1000).toISOString();
+      }
+    }
+
+    // If activating immediately, pause currently live rounds so students route cleanly here
     if (activate_now) {
       await supabaseAdmin
         .from('rounds')
@@ -185,12 +255,11 @@ export async function POST(req: NextRequest) {
         .eq('status', 'live');
     }
 
-    const metadataDescription = [
-      EMERGENCY_MARKER,
-      `[SUBJECT:${cleanSubject}]`,
-      `[SECTION:${cleanSection}]`,
-      notes ? String(notes).trim() : `Emergency ${cleanSubject} Assessment (${questions.length} Questions)`,
-    ].join(' ');
+    const metadataDescription = buildEmergencyDescription(
+      cleanSubject,
+      cleanSection,
+      notes ? String(notes).trim() : `Emergency ${cleanSubject} Assessment (${questions.length} Questions)`
+    );
 
     const { data: createdRound, error: roundErr } = await supabaseAdmin
       .from('rounds')
@@ -223,7 +292,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Ensure subject exists in subjects table (best-effort, non-blocking)
+    // Ensure subject exists in subjects table (best-effort)
     let resolvedSubjectId: string | null = null;
     try {
       const { data: existingSub } = await supabaseAdmin
@@ -253,10 +322,9 @@ export async function POST(req: NextRequest) {
         if (newSub) resolvedSubjectId = newSub.id;
       }
     } catch {
-      // Non-fatal if subjects insert conflicts
+      // non-fatal
     }
 
-    // Format questions directly for THIS round only (zero 100-slot cap)
     const formattedQuestions = questions.map((q: any, idx: number) => {
       const rawImage =
         q.image_url ||
@@ -272,7 +340,11 @@ export async function POST(req: NextRequest) {
       let correctAnswer = q.correct_answer;
       if (typeof correctAnswer === 'number') {
         correctAnswer = { type: q.question_type || 'mcq', value: correctAnswer };
-      } else if (typeof correctAnswer === 'string' && !isNaN(Number(correctAnswer)) && (q.question_type || 'mcq') === 'mcq') {
+      } else if (
+        typeof correctAnswer === 'string' &&
+        !isNaN(Number(correctAnswer)) &&
+        (q.question_type || 'mcq') === 'mcq'
+      ) {
         correctAnswer = { type: 'mcq', value: Number(correctAnswer) };
       } else if (!correctAnswer || typeof correctAnswer !== 'object') {
         correctAnswer = { type: q.question_type || 'mcq', value: correctAnswer ?? 0 };
@@ -291,7 +363,7 @@ export async function POST(req: NextRequest) {
         marks: Number(q.marks) || 2,
         negative_marks: 0,
         image_url: formattedImage,
-        image_alt: formattedImage ? (q.image_alt || `Question Figure ${idx + 1}`) : null,
+        image_alt: formattedImage ? q.image_alt || `Question Figure ${idx + 1}` : null,
         category: q.category || qSub,
         difficulty: q.difficulty || 'medium',
         explanation: q.explanation || null,
@@ -299,7 +371,6 @@ export async function POST(req: NextRequest) {
       };
     });
 
-    // Insert in chunks of 100
     const CHUNK_SIZE = 100;
     let insertedCount = 0;
 
@@ -311,7 +382,6 @@ export async function POST(req: NextRequest) {
         .select('id');
 
       if (qErr) {
-        // Roll back the created round so no empty orphan round remains
         await supabaseAdmin.from('rounds').delete().eq('id', createdRound.id);
         return NextResponse.json(
           { error: `Failed to upload questions: ${qErr.message}` },
@@ -328,7 +398,9 @@ export async function POST(req: NextRequest) {
         inserted_count: insertedCount,
         message: activate_now
           ? `Emergency Test "${finalTitle}" created with ${insertedCount} questions and is now LIVE!`
-          : `Emergency Test "${finalTitle}" created with ${insertedCount} questions (saved as Draft — ready to activate anytime).`,
+          : startIso
+          ? `Emergency Test "${finalTitle}" scheduled (${insertedCount} questions). Will auto-start & auto-end on schedule, or you can Start Now anytime.`
+          : `Emergency Test "${finalTitle}" created with ${insertedCount} questions (Draft — ready to activate anytime).`,
       },
       { status: 201 }
     );
@@ -340,7 +412,7 @@ export async function POST(req: NextRequest) {
   }
 }
 
-// ── PUT: Activate / Deactivate / Complete / Edit an Emergency Test ──
+// ── PUT: Manual Start (even early), Pause, Extend, Close & Grade, or Edit Metadata/Schedule ──
 export async function PUT(req: NextRequest) {
   const auth = await requireAdmin(req);
   if (isAuthError(auth)) {
@@ -349,7 +421,20 @@ export async function PUT(req: NextRequest) {
 
   try {
     const body = await req.json();
-    const { round_id, action, duration_minutes, start_time, title } = body;
+    const {
+      round_id,
+      action,
+      duration_minutes,
+      start_time,
+      end_time,
+      title,
+      subject_name,
+      target_section,
+      randomize_questions,
+      randomize_options,
+      show_results,
+      extra_minutes,
+    } = body;
 
     if (!round_id || !action) {
       return NextResponse.json({ error: 'round_id and action are required' }, { status: 400 });
@@ -366,25 +451,38 @@ export async function PUT(req: NextRequest) {
     }
 
     const now = new Date();
+    const nowIso = now.toISOString();
 
     if (action === 'activate') {
-      // Deactivate other live rounds so students are routed cleanly to this Emergency Test
       await supabaseAdmin
         .from('rounds')
-        .update({ status: 'draft' })
+        .update({ status: 'draft', start_time: null })
         .eq('status', 'live')
         .neq('id', round_id);
 
       const dur = Number(duration_minutes || existingRound.duration_minutes || 45);
-      const endIso = new Date(now.getTime() + dur * 60 * 1000).toISOString();
+      // Preserve explicit future end_time if valid, otherwise compute now + duration
+      let endIso = new Date(now.getTime() + dur * 60 * 1000).toISOString();
+      if (end_time) {
+        const customEnd = new Date(end_time);
+        if (!isNaN(customEnd.getTime()) && customEnd.getTime() > now.getTime()) {
+          endIso = customEnd.toISOString();
+        }
+      } else if (existingRound.end_time) {
+        const prevEnd = new Date(existingRound.end_time);
+        if (!isNaN(prevEnd.getTime()) && prevEnd.getTime() > now.getTime()) {
+          endIso = prevEnd.toISOString();
+        }
+      }
 
       const { data: updated, error: updErr } = await supabaseAdmin
         .from('rounds')
         .update({
           status: 'live',
-          started_at: now.toISOString(),
-          start_time: now.toISOString(),
+          started_at: nowIso,
+          start_time: nowIso,
           end_time: endIso,
+          ended_at: null,
         })
         .eq('id', round_id)
         .select()
@@ -395,11 +493,12 @@ export async function PUT(req: NextRequest) {
       return NextResponse.json({
         success: true,
         round: updated,
-        message: `"${existingRound.title}" is now LIVE! Students can enter and take the test.`,
+        message: `"${existingRound.title}" is now LIVE! Auto-ends at ${new Date(endIso).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' })} IST (or end manually anytime).`,
       });
     }
 
     if (action === 'deactivate') {
+      // Clear start_time so auto-scheduler won't re-activate a manually paused round
       const { data: updated, error: updErr } = await supabaseAdmin
         .from('rounds')
         .update({ status: 'draft', start_time: null })
@@ -412,84 +511,23 @@ export async function PUT(req: NextRequest) {
       return NextResponse.json({
         success: true,
         round: updated,
-        message: `"${existingRound.title}" deactivated (paused in Draft mode).`,
+        message: `"${existingRound.title}" paused (Draft mode).`,
       });
     }
 
-    if (action === 'complete') {
-      // Grade and auto-submit any in-progress attempts before closing
-      const { data: inProgressAttempts } = await supabaseAdmin
-        .from('attempts')
-        .select('id, question_order')
-        .eq('round_id', round_id)
-        .eq('status', 'in_progress');
-
-      if (inProgressAttempts && inProgressAttempts.length > 0) {
-        const { data: roundQuestions } = await supabaseAdmin
-          .from('questions')
-          .select('id, question_type, options, correct_answer, marks')
-          .eq('round_id', round_id);
-
-        const qMap = new Map<string, any>();
-        (roundQuestions || []).forEach((q) => qMap.set(q.id, q));
-
-        for (const att of inProgressAttempts) {
-          const { data: responses } = await supabaseAdmin
-            .from('responses')
-            .select('question_id, selected')
-            .eq('attempt_id', att.id);
-
-          const respMap = new Map<string, string>();
-          (responses || []).forEach((r) => {
-            if (r.selected !== null && r.selected !== undefined) {
-              respMap.set(r.question_id, String(r.selected));
-            }
-          });
-
-          const qIds: string[] = Array.isArray(att.question_order) && att.question_order.length > 0
-            ? att.question_order
-            : (roundQuestions || []).map((q) => q.id);
-
-          let score = 0;
-          let totalMarks = 0;
-
-          for (const qId of qIds) {
-            const q = qMap.get(qId);
-            if (!q) continue;
-            const maxM = Number(q.marks || 2);
-            totalMarks += maxM;
-
-            const userSel = respMap.get(qId);
-            if (userSel !== undefined && userSel.trim() !== '') {
-              const evalRes = evaluateAnswerDetailed(q, userSel);
-              const awarded = evalRes.isCorrect ? maxM : 0;
-              score += awarded;
-
-              await supabaseAdmin
-                .from('responses')
-                .update({ is_correct: evalRes.isCorrect, marks_awarded: awarded })
-                .eq('attempt_id', att.id)
-                .eq('question_id', qId);
-            }
-          }
-
-          await supabaseAdmin
-            .from('attempts')
-            .update({
-              status: 'submitted',
-              submitted_at: now.toISOString(),
-              score: Math.max(0, Math.round(score * 100) / 100),
-              total_marks: totalMarks,
-            })
-            .eq('id', att.id);
-        }
-      }
+    if (action === 'extend_end') {
+      const addMins = Math.max(1, Number(extra_minutes || 15));
+      const baseEnd = existingRound.end_time
+        ? Math.max(now.getTime(), new Date(existingRound.end_time).getTime())
+        : now.getTime();
+      const newEndIso = new Date(baseEnd + addMins * 60 * 1000).toISOString();
+      const newDuration = Number(existingRound.duration_minutes || 45) + addMins;
 
       const { data: updated, error: updErr } = await supabaseAdmin
         .from('rounds')
         .update({
-          status: 'closed',
-          ended_at: now.toISOString(),
+          end_time: newEndIso,
+          duration_minutes: newDuration,
         })
         .eq('id', round_id)
         .select()
@@ -500,14 +538,20 @@ export async function PUT(req: NextRequest) {
       return NextResponse.json({
         success: true,
         round: updated,
-        message: `"${existingRound.title}" closed and finalized. Results are ready for download.`,
+        message: `Extended end time by +${addMins} minutes.`,
       });
     }
 
-    if (action === 'update_duration' && duration_minutes) {
+    if (action === 'complete') {
+      await finalizeInProgressAttemptsForRound(round_id, nowIso);
+
       const { data: updated, error: updErr } = await supabaseAdmin
         .from('rounds')
-        .update({ duration_minutes: Math.max(1, Number(duration_minutes)) })
+        .update({
+          status: 'closed',
+          ended_at: nowIso,
+          end_time: nowIso,
+        })
         .eq('id', round_id)
         .select()
         .single();
@@ -517,15 +561,22 @@ export async function PUT(req: NextRequest) {
       return NextResponse.json({
         success: true,
         round: updated,
-        message: `Duration updated to ${duration_minutes} minutes.`,
+        message: `"${existingRound.title}" ended, graded, and finalized.`,
       });
     }
 
-    if (action === 'update_schedule') {
-      const patch: Record<string, any> = {};
-      if (title !== undefined && String(title).trim()) patch.title = String(title).trim();
-      if (duration_minutes !== undefined) patch.duration_minutes = Math.max(1, Number(duration_minutes));
-      if (start_time !== undefined) patch.start_time = start_time ? new Date(start_time).toISOString() : null;
+    if (action === 'update_duration' && duration_minutes) {
+      const dur = Math.max(1, Number(duration_minutes));
+      const patch: Record<string, any> = { duration_minutes: dur };
+      if (existingRound.status === 'live' && existingRound.started_at) {
+        patch.end_time = new Date(
+          new Date(existingRound.started_at).getTime() + dur * 60 * 1000
+        ).toISOString();
+      } else if (existingRound.start_time) {
+        patch.end_time = new Date(
+          new Date(existingRound.start_time).getTime() + dur * 60 * 1000
+        ).toISOString();
+      }
 
       const { data: updated, error: updErr } = await supabaseAdmin
         .from('rounds')
@@ -539,7 +590,54 @@ export async function PUT(req: NextRequest) {
       return NextResponse.json({
         success: true,
         round: updated,
-        message: 'Emergency Test schedule updated.',
+        message: `Duration updated to ${dur} minutes.`,
+      });
+    }
+
+    if (action === 'update_schedule') {
+      const patch: Record<string, any> = {};
+      if (title !== undefined && String(title).trim()) patch.title = String(title).trim();
+      if (duration_minutes !== undefined) patch.duration_minutes = Math.max(1, Number(duration_minutes));
+      if (randomize_questions !== undefined) patch.randomize_questions = Boolean(randomize_questions);
+      if (randomize_options !== undefined) patch.randomize_options = Boolean(randomize_options);
+      if (show_results !== undefined) patch.show_results = Boolean(show_results);
+
+      if (start_time !== undefined) {
+        patch.start_time = start_time ? new Date(start_time).toISOString() : null;
+      }
+      if (end_time !== undefined) {
+        patch.end_time = end_time ? new Date(end_time).toISOString() : null;
+      }
+
+      const effectiveStart = patch.start_time !== undefined ? patch.start_time : existingRound.start_time;
+      const effectiveEnd = patch.end_time !== undefined ? patch.end_time : existingRound.end_time;
+      if (effectiveStart && effectiveEnd && new Date(effectiveEnd).getTime() <= new Date(effectiveStart).getTime()) {
+        return NextResponse.json(
+          { error: 'End Time must be later than Start Time.' },
+          { status: 400 }
+        );
+      }
+
+      if (subject_name !== undefined || target_section !== undefined) {
+        const meta = extractEmergencyMeta(existingRound.description);
+        const newSub = subject_name ? String(subject_name).trim() : meta.subject || 'General ECE';
+        const newSec = target_section ? String(target_section).trim().toUpperCase() : meta.targetSection;
+        patch.description = buildEmergencyDescription(newSub, newSec, meta.cleanDescription);
+      }
+
+      const { data: updated, error: updErr } = await supabaseAdmin
+        .from('rounds')
+        .update(patch)
+        .eq('id', round_id)
+        .select()
+        .single();
+
+      if (updErr) return NextResponse.json({ error: updErr.message }, { status: 500 });
+
+      return NextResponse.json({
+        success: true,
+        round: updated,
+        message: 'Emergency Test schedule & metadata updated.',
       });
     }
 

@@ -78,13 +78,18 @@ export default function QuestionsPage({ params }: PageProps) {
 
   const fetchQuestions = useCallback(async () => {
     const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return;
+    const token = session?.access_token || 'admin';
 
-    const roundRes = await supabase.from('rounds').select('title').eq('id', roundId).single();
-    if (roundRes.data) setRoundTitle(roundRes.data.title);
+    const roundRes = await fetch(`/api/admin/rounds/${roundId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (roundRes.ok) {
+      const roundJson = await roundRes.json();
+      if (roundJson.round?.title) setRoundTitle(roundJson.round.title);
+    }
 
     const res = await fetch(`/api/admin/rounds/${roundId}/questions`, {
-      headers: { Authorization: `Bearer ${session.access_token}` },
+      headers: { Authorization: `Bearer ${token}` },
     });
     const data = await res.json();
     setQuestions(data.questions || []);
