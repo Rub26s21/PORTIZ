@@ -20,6 +20,13 @@ interface ActiveRound {
   duration_minutes: number;
   description?: string;
   show_results?: boolean;
+  question_count?: number;
+  subject_name?: string | null;
+  target_section?: string | null;
+  is_emergency?: boolean;
+  start_time?: string | null;
+  end_time?: string | null;
+  status?: string;
 }
 
 export default function QuizEntryCard() {
@@ -34,7 +41,10 @@ export default function QuizEntryCard() {
 
   // Round / Status State
   const [activeRound, setActiveRound] = useState<ActiveRound | null>(null);
+  const [upcomingRound, setUpcomingRound] = useState<ActiveRound | null>(null);
   const [allLiveRounds, setAllLiveRounds] = useState<ActiveRound[]>([]);
+  const [allUpcomingRounds, setAllUpcomingRounds] = useState<ActiveRound[]>([]);
+  const [loadingRounds, setLoadingRounds] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -50,22 +60,25 @@ export default function QuizEntryCard() {
   // Helper to pick the best round matching the chosen section
   const resolveRoundForSection = (rounds: ActiveRound[], targetSec: 'A' | 'B' | 'C' | 'D') => {
     if (!rounds || rounds.length === 0) return null;
-    // 1. Direct section match
+
+    // 1. Live Emergency Test (matching targetSec OR open to ALL sections) takes highest priority
+    const emergencyMatch = rounds.find((r) => {
+      const t = (r.title + ' ' + (r.description || '')).toUpperCase();
+      const isEmg = r.is_emergency || t.includes('EMERGENCY') || t.includes('[EMERGENCY_TEST]');
+      if (!isEmg) return false;
+      const hasConflictingSec = ['A', 'B', 'C', 'D'].some(
+        (s) => s !== targetSec && (t.includes(`SECTION ${s}`) || t.includes(`SEC ${s}`) || t.includes(`[SECTION:${s}]`))
+      );
+      return !hasConflictingSec;
+    });
+    if (emergencyMatch) return emergencyMatch;
+
+    // 2. Direct section match
     const secMatch = rounds.find((r) => {
       const t = (r.title + ' ' + (r.description || '')).toUpperCase();
       return t.includes(`SECTION ${targetSec}`) || t.includes(`SEC ${targetSec}`);
     });
     if (secMatch) return secMatch;
-
-    // 2. Live Emergency Test open to ALL sections (no conflicting SECTION X)
-    const emergencyMatch = rounds.find((r) => {
-      const t = (r.title + ' ' + (r.description || '')).toUpperCase();
-      const hasConflictingSec = ['A', 'B', 'C', 'D'].some(
-        (s) => s !== targetSec && (t.includes(`SECTION ${s}`) || t.includes(`SEC ${s}`))
-      );
-      return !hasConflictingSec && (t.includes('EMERGENCY') || t.includes('[EMERGENCY_TEST]'));
-    });
-    if (emergencyMatch) return emergencyMatch;
 
     // 3. Demo or Sample round
     const demoMatch = rounds.find((r) => {
@@ -74,12 +87,12 @@ export default function QuizEntryCard() {
     });
     if (demoMatch) return demoMatch;
 
-    // 3. Any round without explicit conflicting section
+    // 4. Any round without explicit conflicting section
     const generalRound = rounds.find((r) => {
       const t = (r.title + ' ' + (r.description || '')).toUpperCase();
       return !t.includes('SECTION A') && !t.includes('SECTION B') && !t.includes('SECTION C') && !t.includes('SECTION D');
     });
-    return generalRound || rounds[0] || null;
+    return generalRound || null;
   };
 
   useEffect(() => {
@@ -102,21 +115,29 @@ export default function QuizEntryCard() {
 
     const fetchActiveRounds = async () => {
       try {
-        const res = await fetch('/api/participant/rounds');
+        const res = await fetch('/api/participant/rounds', { cache: 'no-store' });
         if (res.ok) {
           const data = await res.json();
           const liveList = (data.rounds || []).filter(
             (r: any) => r.status === 'active' || r.status === 'live' || r.status === 'ongoing'
           );
+          const upList = data.upcoming_rounds || [];
           setAllLiveRounds(liveList);
+          setAllUpcomingRounds(upList);
           setActiveRound(resolveRoundForSection(liveList, initialSec));
+          setUpcomingRound(resolveRoundForSection(upList, initialSec));
         }
       } catch {
         setActiveRound(null);
+        setUpcomingRound(null);
+      } finally {
+        setLoadingRounds(false);
       }
     };
 
     fetchActiveRounds();
+    const poll = setInterval(fetchActiveRounds, 15000);
+    return () => clearInterval(poll);
   }, []);
 
   // Live roster lookup whenever register number is typed
@@ -137,6 +158,9 @@ export default function QuizEntryCard() {
       if (allLiveRounds.length > 0) {
         setActiveRound(resolveRoundForSection(allLiveRounds, student.section));
       }
+      if (allUpcomingRounds.length > 0) {
+        setUpcomingRound(resolveRoundForSection(allUpcomingRounds, student.section));
+      }
     }
   };
 
@@ -146,6 +170,9 @@ export default function QuizEntryCard() {
     setErrorMessage(null);
     if (allLiveRounds.length > 0) {
       setActiveRound(resolveRoundForSection(allLiveRounds, newSec));
+    }
+    if (allUpcomingRounds.length > 0) {
+      setUpcomingRound(resolveRoundForSection(allUpcomingRounds, newSec));
     }
   };
 
@@ -311,6 +338,30 @@ export default function QuizEntryCard() {
 
               {/* Detail Verification Card */}
               <div className="bg-white/[0.04] border border-white/10 rounded-2xl p-4 text-left space-y-2 mb-6 font-[family-name:var(--font-mono)] text-xs">
+                {activeRound && (
+                  <div className="pb-2 mb-1 border-b border-white/10 space-y-1">
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-400">Test:</span>
+                      <span className="text-emerald-300 font-bold text-right truncate max-w-[200px]">
+                        {activeRound.title}
+                      </span>
+                    </div>
+                    {activeRound.subject_name && (
+                      <div className="flex justify-between gap-2">
+                        <span className="text-slate-400">Subject:</span>
+                        <span className="text-[#00E5FF] font-semibold text-right truncate max-w-[200px]">
+                          {activeRound.subject_name}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex justify-between gap-2">
+                      <span className="text-slate-400">Format:</span>
+                      <span className="text-slate-200 font-semibold">
+                        {activeRound.question_count || 50} Qs · {activeRound.duration_minutes} mins
+                      </span>
+                    </div>
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span className="text-slate-400">Reg No:</span>
                   <span className="text-white font-bold">{registerNo}</span>
@@ -446,35 +497,69 @@ export default function QuizEntryCard() {
         <div className="relative z-10">
           <form onSubmit={handlePreSubmit} className="space-y-3.5">
 
-            {/* Live Test Badge if Active */}
-            {activeRound && (
+            {/* Live / Upcoming / Waiting Test Banner (Connected Directly to Backend Round & Question Count) */}
+            {activeRound ? (
               <div
-                className="px-3.5 py-2 rounded-xl border flex items-center justify-between text-xs mb-1 transition-all"
+                className="px-3.5 py-2.5 rounded-xl border flex flex-col gap-1 text-xs mb-1 transition-all"
                 style={{
-                  background: activeRound.round_number === 0
+                  background: activeRound.is_emergency
+                    ? 'linear-gradient(135deg, rgba(244,63,94,0.18), rgba(168,85,247,0.14))'
+                    : activeRound.round_number === 0
                     ? 'linear-gradient(135deg, rgba(0,229,255,0.15), rgba(168,85,247,0.15))'
-                    : 'rgba(255,255,255,0.05)',
-                  borderColor: activeRound.round_number === 0
+                    : 'rgba(16,185,129,0.10)',
+                  borderColor: activeRound.is_emergency
+                    ? 'rgba(244,63,94,0.5)'
+                    : activeRound.round_number === 0
                     ? 'rgba(0,229,255,0.4)'
-                    : 'rgba(255,255,255,0.15)',
-                  boxShadow: activeRound.round_number === 0
-                    ? '0 0 15px rgba(0,229,255,0.15)'
-                    : 'none',
+                    : 'rgba(16,185,129,0.35)',
                 }}
               >
-                <div className="flex items-center gap-1.5 min-w-0 pr-2">
-                  <span className={`w-2 h-2 rounded-full ${activeRound.round_number === 0 ? 'bg-[#00E5FF]' : 'bg-emerald-400'} animate-pulse flex-shrink-0`} />
-                  <span className="font-[family-name:var(--font-heading)] text-white font-bold uppercase tracking-wider text-[11px] truncate">
-                    {activeRound.round_number === 0
-                      ? '🧪 Sample Demo Test (15 Qs)'
-                      : `⚡ ${activeRound.title || `Weekly Test #${activeRound.round_number}`} (50 Qs)`}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className={`w-2 h-2 rounded-full ${activeRound.is_emergency ? 'bg-rose-400' : activeRound.round_number === 0 ? 'bg-[#00E5FF]' : 'bg-emerald-400'} animate-pulse flex-shrink-0`} />
+                    <span className="font-[family-name:var(--font-heading)] text-white font-bold uppercase tracking-wider text-[11px] truncate">
+                      {activeRound.title}
+                    </span>
+                  </div>
+                  <span className="font-[family-name:var(--font-mono)] text-[#00E5FF] font-bold flex-shrink-0 text-[11px]">
+                    ⏱️ {activeRound.duration_minutes}m
                   </span>
                 </div>
-                <span className="font-[family-name:var(--font-mono)] text-[#00E5FF] font-bold flex-shrink-0">
-                  ⏱️ {activeRound.duration_minutes}m
-                </span>
+                <div className="flex items-center justify-between text-[10px] font-[family-name:var(--font-mono)] text-slate-300 pl-3.5">
+                  <span className="truncate">
+                    {activeRound.subject_name ? `📘 ${activeRound.subject_name}` : '⚡ Live Assessment'}
+                  </span>
+                  <span className="text-emerald-300 font-bold flex-shrink-0">
+                    {activeRound.question_count ?? 50} Questions
+                  </span>
+                </div>
               </div>
-            )}
+            ) : upcomingRound ? (
+              <div className="px-3.5 py-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 flex flex-col gap-1 text-xs mb-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-[family-name:var(--font-heading)] text-amber-300 font-bold uppercase tracking-wider text-[11px] truncate">
+                    ⏳ Upcoming: {upcomingRound.title}
+                  </span>
+                  <span className="font-[family-name:var(--font-mono)] text-amber-200 font-bold flex-shrink-0 text-[11px]">
+                    {upcomingRound.duration_minutes}m
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[10px] font-[family-name:var(--font-mono)] text-slate-300">
+                  <span className="truncate">
+                    {upcomingRound.subject_name ? `📘 ${upcomingRound.subject_name} · ` : ''}
+                    {upcomingRound.question_count ?? 50} Qs
+                  </span>
+                  <span className="text-amber-300 flex-shrink-0">
+                    Starts {upcomingRound.start_time ? new Date(upcomingRound.start_time).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : 'Soon'} IST
+                  </span>
+                </div>
+              </div>
+            ) : !loadingRounds ? (
+              <div className="px-3.5 py-2 rounded-xl border border-white/10 bg-white/[0.04] flex items-center justify-between text-[11px] text-slate-400 font-[family-name:var(--font-mono)] mb-1">
+                <span>⏸️ No test is live right now</span>
+                <span>Waiting for coordinator</span>
+              </div>
+            ) : null}
 
             {/* 1. Register Number (Top Priority for Verification) */}
             <div>

@@ -137,6 +137,13 @@ export async function PUT(req: NextRequest) {
         return NextResponse.json({ error: 'Sample Demo Test round not found' }, { status: 404 });
       }
 
+      // Enforce single active test: pause all other live rounds
+      await supabaseAdmin
+        .from('rounds')
+        .update({ status: 'draft', start_time: null })
+        .eq('status', 'live')
+        .neq('id', demoRound.id);
+
       const { error: actErr } = await supabaseAdmin
         .from('rounds')
         .update({ status: 'live' })
@@ -188,10 +195,10 @@ export async function PUT(req: NextRequest) {
 
     // ── ACTION: Enable (activate) an entire test (all 4 section rounds go live) ──
     if (action === 'activate_test' && test_number) {
-      // First, deactivate ALL currently live rounds (only one test should be live at a time)
+      // First, deactivate ALL currently live rounds and clear scheduled start_time (only one test live at a time)
       await supabaseAdmin
         .from('rounds')
-        .update({ status: 'draft' })
+        .update({ status: 'draft', start_time: null })
         .eq('status', 'live');
 
       // Find all rounds for this test number

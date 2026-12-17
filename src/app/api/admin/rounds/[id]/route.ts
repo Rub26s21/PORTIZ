@@ -47,8 +47,14 @@ export async function PUT(
   try {
     const body = await req.json();
 
-    // When admin sets round to LIVE → record started_at and compute end_time
+    // When admin sets round to LIVE → pause other live rounds, record started_at and compute end_time
     if (body.status === 'live') {
+      await supabaseAdmin
+        .from('rounds')
+        .update({ status: 'draft', start_time: null })
+        .eq('status', 'live')
+        .neq('id', id);
+
       const { data: currentRound } = await supabaseAdmin
         .from('rounds')
         .select('duration_minutes, status')

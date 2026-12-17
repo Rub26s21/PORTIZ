@@ -71,7 +71,7 @@ export async function POST(req: NextRequest) {
         .eq('id', roundIdToUse)
         .maybeSingle();
 
-      if (round) {
+      if (round && ['active', 'live', 'published', 'ongoing'].includes(round.status)) {
         // Cross-section mismatch check: If round is explicitly named for a DIFFERENT section, reject it
         const t = (round.title + ' ' + (round.description || '')).toUpperCase();
         const hasOtherSection = ['A', 'B', 'C', 'D'].some(
@@ -83,117 +83,70 @@ export async function POST(req: NextRequest) {
           // Explicit mismatch! Reroute to student's proper section round
           roundIdToUse = null;
         }
+      } else {
+        roundIdToUse = null;
       }
     }
 
-    // 1b. Search for live/active/published rounds matching student's section
+    // 1b. Search for currently LIVE rounds (prioritize Emergency Test, then exact section, then general)
     if (!targetRound) {
       const { data: liveRounds } = await supabaseAdmin
         .from('rounds')
         .select('id, status, title, description, randomize_questions, show_results, round_number')
-        .in('status', ['active', 'live', 'published', 'ongoing'])
-        .order('round_number', { ascending: true });
+        .in('status', ['active', 'live', 'ongoing'])
+        .order('round_number', { ascending: false });
 
       if (liveRounds && liveRounds.length > 0) {
-        // 1. Prioritize round strictly matching student's section (e.g. Section A, Section B, Section C, Section D)
-        const sectionMatch = liveRounds.find((r) => {
+        // 1. Prioritize live Emergency Test matching student's section OR open to all sections
+        const emergencyMatch = liveRounds.find((r) => {
           const t = (r.title + ' ' + (r.description || '')).toUpperCase();
-          return t.includes(`SECTION ${studentSection}`) || t.includes(`SEC ${studentSection}`) || t.endsWith(`— ${studentSection}`) || t.endsWith(`- ${studentSection}`);
+          const isEmg = t.includes('[EMERGENCY_TEST]') || t.startsWith('EMERGENCY TEST');
+          if (!isEmg) return false;
+          const hasOtherSec = ['A', 'B', 'C', 'D'].some(
+            (s) => s !== studentSection && (t.includes(`SECTION ${s}`) || t.includes(`SEC ${s}`) || t.includes(`[SECTION:${s}]`))
+          );
+          return !hasOtherSec;
         });
 
-        if (sectionMatch) {
-          targetRound = sectionMatch;
+        if (emergencyMatch) {
+          targetRound = emergencyMatch;
           roundIdToUse = targetRound.id;
         } else {
-          // 2. Check for a live Emergency Test or general all-section live round (no conflicting SECTION X)
-          const generalLiveMatch = liveRounds.find((r) => {
+          // 2. Prioritize round strictly matching student's section
+          const sectionMatch = liveRounds.find((r) => {
             const t = (r.title + ' ' + (r.description || '')).toUpperCase();
-            const hasConflictingSec = ['A', 'B', 'C', 'D'].some(
-              (s) => s !== studentSection && (t.includes(`SECTION ${s}`) || t.includes(`SEC ${s}`))
-            );
-            return !hasConflictingSec;
+            return t.includes(`SECTION ${studentSection}`) || t.includes(`SEC ${studentSection}`) || t.endsWith(`— ${studentSection}`) || t.endsWith(`- ${studentSection}`);
           });
 
-          if (generalLiveMatch) {
-            targetRound = generalLiveMatch;
+          if (sectionMatch) {
+            targetRound = sectionMatch;
             roundIdToUse = targetRound.id;
           } else {
-            // 3. If another section's Test N is live, find the corresponding round for this student's section
-            const activeTestNum = liveRounds.reduce((foundNum, r) => {
-              if (foundNum) return foundNum;
-              const m = r.title?.match(/Test\s+(\d+)/i);
-              return m ? parseInt(m[1], 10) : null;
-            }, null as number | null);
+            // 3. General all-section live round (no conflicting SECTION X)
+            const generalLiveMatch = liveRounds.find((r) => {
+              const t = (r.title + ' ' + (r.description || '')).toUpperCase();
+              const hasConflictingSec = ['A', 'B', 'C', 'D'].some(
+                (s) => s !== studentSection && (t.includes(`SECTION ${s}`) || t.includes(`SEC ${s}`))
+              );
+              return !hasConflictingSec;
+            });
 
-            if (activeTestNum) {
-              const { data: matchedTestRound } = await supabaseAdmin
-                .from('rounds')
-                .select('id, status, title, description, randomize_questions, show_results, round_number')
-                .ilike('title', `Test ${activeTestNum} — Section ${studentSection}%`)
-                .maybeSingle();
-
-              if (matchedTestRound) {
-                targetRound = matchedTestRound;
-                roundIdToUse = targetRound.id;
-                if (matchedTestRound.status !== 'live') {
-                  await supabaseAdmin
-                    .from('rounds')
-                    .update({ status: 'live' })
-                    .eq('id', matchedTestRound.id);
-                }
-              }
+            if (generalLiveMatch) {
+              targetRound = generalLiveMatch;
+              roundIdToUse = targetRound.id;
             }
           }
         }
       }
     }
 
-    // 1c. If still no active round found, find the latest scheduled round specifically for this section
-    if (!targetRound) {
-      const { data: secRounds } = await supabaseAdmin
-        .from('rounds')
-        .select('id, status, title, description, randomize_questions, show_results')
-        .ilike('title', `%Section ${studentSection}%`)
-        .order('round_number', { ascending: false })
-        .limit(1);
-
-      if (secRounds && secRounds.length > 0) {
-        targetRound = secRounds[0];
-        roundIdToUse = targetRound.id;
-
-        // Auto-activate this section round to 'live'
-        await supabaseAdmin
-          .from('rounds')
-          .update({ status: 'live' })
-          .eq('id', targetRound.id);
-      }
-    }
-
-    // 1e. If no rounds exist in DB at all, auto-create one for this exact section!
+    // 1c. If NO test is currently live, do NOT silently activate unrelated draft tests (like Test 32).
+    // Send the student cleanly to the waiting room until the coordinator / schedule starts the test.
     if (!targetRound || !roundIdToUse) {
-      const { data: createdRound, error: createErr } = await supabaseAdmin
-        .from('rounds')
-        .insert({
-          round_number: 1,
-          title: `Weekly Assessment #1 - Section ${studentSection}`,
-          description: `Department Assessment (50 Questions | Section ${studentSection})`,
-          duration_minutes: 45,
-          status: 'live',
-          randomize_questions: true,
-          randomize_options: true,
-          show_results: true,
-        })
-        .select()
-        .single();
-
-      if (createErr || !createdRound) {
-        return NextResponse.json({
-          error: 'No assessment is currently available. Please contact your coordinator.'
-        }, { status: 500 });
-      }
-
-      targetRound = createdRound;
-      roundIdToUse = createdRound.id;
+      return NextResponse.json({
+        waiting: true,
+        message: 'No live assessment is currently active. Please wait for the coordinator to start the round.',
+      });
     }
 
     // 2. Upsert participant in participants table WITH EXPLICIT SECTION PRESERVATION

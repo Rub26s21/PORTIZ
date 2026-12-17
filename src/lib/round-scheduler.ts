@@ -112,6 +112,13 @@ export async function syncScheduledRounds(): Promise<{
             .eq('id', r.id);
           autoClosedIds.push(r.id);
         } else {
+          // Enforce single active test: deactivate any other live rounds before starting this one
+          await supabaseAdmin
+            .from('rounds')
+            .update({ status: 'draft', start_time: null })
+            .eq('status', 'live')
+            .neq('id', r.id);
+
           // Start window arrived -> transition to live
           const computedEnd =
             r.end_time ||
@@ -157,3 +164,4 @@ export async function syncScheduledRounds(): Promise<{
 
   return { autoStartedIds, autoClosedIds };
 }
+
