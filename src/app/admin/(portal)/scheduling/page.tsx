@@ -6,8 +6,13 @@ import { supabase } from '@/lib/supabase/client';
 import GlassCard from '@/components/shared/GlassCard';
 import GalaxyButton from '@/components/shared/GalaxyButton';
 import FadeIn from '@/components/shared/FadeIn';
-import { Calendar, Clock, Play, Pause, CheckCircle2, ChevronDown, ChevronUp, Settings, Layers, Users, BookOpen } from 'lucide-react';
+import { Calendar, Clock, Play, Pause, CheckCircle2, ChevronDown, ChevronUp, Settings, Layers, Users, BookOpen, Zap } from 'lucide-react';
 import toast from 'react-hot-toast';
+import {
+  EmergencyTestModal,
+  EmergencyTestsPanel,
+  EmergencyTestItem,
+} from '@/components/admin/EmergencyTestModal';
 
 interface SectionInfo {
   section: string;
@@ -50,6 +55,9 @@ export default function SchedulingDashboardPage() {
   const [durationValue, setDurationValue] = useState(60);
   const [demoDuration, setDemoDuration] = useState<number>(15);
   const [editingDemoDuration, setEditingDemoDuration] = useState<boolean>(false);
+  const [emergencyTests, setEmergencyTests] = useState<EmergencyTestItem[]>([]);
+  const [loadingEmergency, setLoadingEmergency] = useState(true);
+  const [showEmergencyModal, setShowEmergencyModal] = useState(false);
 
   const fetchTests = useCallback(async () => {
     try {
@@ -76,9 +84,29 @@ export default function SchedulingDashboardPage() {
     }
   }, []);
 
+  const fetchEmergencyTests = useCallback(async () => {
+    setLoadingEmergency(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token || 'admin';
+      const res = await fetch('/api/admin/emergency-tests', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const json = await res.json();
+        setEmergencyTests(json.emergency_tests || []);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingEmergency(false);
+    }
+  }, []);
+
   useEffect(() => {
     fetchTests();
-  }, [fetchTests]);
+    fetchEmergencyTests();
+  }, [fetchTests, fetchEmergencyTests]);
 
   const handleAction = async (action: string, testNumber: number) => {
     setActionLoading(testNumber);
@@ -237,6 +265,14 @@ export default function SchedulingDashboardPage() {
               1,600 Questions → 32 Batches → 32 Tests (128 Rounds) → 16 Weeks (4 Cycles) of Latin Square Rotation
             </p>
           </div>
+
+          <button
+            onClick={() => setShowEmergencyModal(true)}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-gradient-to-r from-[#F43F5E] to-[#E11D48] hover:opacity-95 text-white text-xs font-[family-name:var(--font-heading)] font-extrabold shadow-[0_0_25px_rgba(244,63,94,0.4)] border border-rose-300/40 cursor-pointer transition-all"
+          >
+            <Zap size={15} className="text-yellow-200" />
+            <span>Emergency Test</span>
+          </button>
         </div>
 
         {/* ═══ CYCLE FILTER TABS ═══ */}
@@ -300,6 +336,19 @@ export default function SchedulingDashboardPage() {
             </div>
           ))}
         </div>
+      </FadeIn>
+
+      {/* ═══ EMERGENCY TESTS CONTROLLER ═══ */}
+      <FadeIn delay={0.04}>
+        <EmergencyTestsPanel
+          tests={emergencyTests}
+          loading={loadingEmergency}
+          onRefresh={() => {
+            fetchEmergencyTests();
+            fetchTests();
+          }}
+          onOpenCreate={() => setShowEmergencyModal(true)}
+        />
       </FadeIn>
 
       {/* ═══ SAMPLE / DEMO TEST CONTROLLER ═══ */}
@@ -730,6 +779,15 @@ export default function SchedulingDashboardPage() {
           </div>
         )}
       </FadeIn>
+
+      <EmergencyTestModal
+        open={showEmergencyModal}
+        onClose={() => setShowEmergencyModal(false)}
+        onCreated={() => {
+          fetchEmergencyTests();
+          fetchTests();
+        }}
+      />
     </div>
   );
 }

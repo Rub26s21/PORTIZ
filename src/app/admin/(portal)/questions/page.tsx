@@ -14,6 +14,11 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import * as XLSX from 'xlsx';
+import {
+  EmergencyTestModal,
+  EmergencyTestsPanel,
+  EmergencyTestItem,
+} from '@/components/admin/EmergencyTestModal';
 
 interface RoundItem {
   id: string;
@@ -202,6 +207,11 @@ export default function QuestionsControlPage() {
   const [autoMode, setAutoMode] = useState<'multi_section_4' | 'single'>('multi_section_4');
   const [autoSubmitting, setAutoSubmitting] = useState(false);
 
+  // Emergency Test State (Custom / Today's 50-Q Excel Bypassing 1600-Bank Slots)
+  const [showEmergencyModal, setShowEmergencyModal] = useState(false);
+  const [emergencyTests, setEmergencyTests] = useState<EmergencyTestItem[]>([]);
+  const [loadingEmergency, setLoadingEmergency] = useState(false);
+
   // ── MASTER BULK UPLOAD (850 - 1600+ QS & FIXED 100-SLOT RECHECKER) STATE ──
   const [showMasterModal, setShowMasterModal] = useState(false);
   const [masterFile, setMasterFile] = useState<File | null>(null);
@@ -322,9 +332,29 @@ export default function QuestionsControlPage() {
     }
   }, [formRoundId, formSubjectName]);
 
+  const fetchEmergencyTests = useCallback(async () => {
+    setLoadingEmergency(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token || 'admin';
+      const res = await fetch('/api/admin/emergency-tests', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const json = await res.json();
+        setEmergencyTests(json.emergency_tests || []);
+      }
+    } catch {
+      // silent
+    } finally {
+      setLoadingEmergency(false);
+    }
+  }, []);
+
   useEffect(() => {
     fetchData();
-  }, [fetchData]);
+    fetchEmergencyTests();
+  }, [fetchData, fetchEmergencyTests]);
 
   useEffect(() => {
     fetchQuestionsList(selectedRoundFilter, subjectFilter, typeFilter, searchTerm, page);
@@ -1141,6 +1171,15 @@ export default function QuestionsControlPage() {
 
           {/* Action Bar */}
           <div className="flex flex-wrap items-center gap-2.5">
+            {/* 🚨 EMERGENCY TEST BUTTON (STANDALONE 50-Q ROUND FROM EXCEL) */}
+            <button
+              onClick={() => setShowEmergencyModal(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-gradient-to-r from-[#F43F5E] to-[#E11D48] hover:opacity-95 text-white text-xs font-[family-name:var(--font-heading)] font-extrabold shadow-[0_0_25px_rgba(244,63,94,0.45)] border border-rose-300/40 cursor-pointer transition-all transform hover:scale-105 active:scale-95"
+            >
+              <Zap size={14} className="text-yellow-200" />
+              <span>Emergency Test</span>
+            </button>
+
             {/* 🌟 MASTER BULK UPLOAD BUTTON (850 - 1600+ QS & DYNAMIC SUBJECTS) */}
             <button
               onClick={() => setShowMasterModal(true)}
@@ -1194,6 +1233,21 @@ export default function QuestionsControlPage() {
 
         <div className="h-[1px] w-full mt-4 bg-gradient-to-r from-transparent via-[rgba(255,255,255,0.2)] to-transparent" />
       </FadeIn>
+
+      {/* ═══ EMERGENCY TESTS MANAGER (ALWAYS ACCESSIBLE EVEN WHEN 1600-BANK IS FULL) ═══ */}
+      {emergencyTests.length > 0 && (
+        <FadeIn delay={0.02}>
+          <EmergencyTestsPanel
+            tests={emergencyTests}
+            loading={loadingEmergency}
+            onRefresh={() => {
+              fetchEmergencyTests();
+              fetchData();
+            }}
+            onOpenCreate={() => setShowEmergencyModal(true)}
+          />
+        </FadeIn>
+      )}
 
       {/* ═══ DYNAMIC SUBJECTS BANK GRID (UNLIMITED SUBJECTS WITH AUTO-CODES) ═══ */}
       <FadeIn delay={0.03}>
@@ -2406,6 +2460,17 @@ export default function QuestionsControlPage() {
           </div>
         </div>
       )}
+
+      {/* ═══ EMERGENCY TEST CREATOR MODAL ═══ */}
+      <EmergencyTestModal
+        open={showEmergencyModal}
+        onClose={() => setShowEmergencyModal(false)}
+        availableSubjects={subjects.map((s) => s.name)}
+        onCreated={() => {
+          fetchEmergencyTests();
+          fetchData();
+        }}
+      />
     </div>
   );
 }

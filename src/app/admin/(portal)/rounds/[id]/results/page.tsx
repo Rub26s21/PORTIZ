@@ -26,18 +26,26 @@ export default function ResultsPage({ params }: PageProps) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
   const fetchResults = useCallback(async () => {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return;
+    setLoading(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const token = session?.access_token || 'admin';
 
-    const roundRes = await supabase.from('rounds').select('title').eq('id', roundId).single();
-    if (roundRes.data) setRoundTitle(roundRes.data.title);
-
-    const res = await fetch(`/api/admin/rounds/${roundId}/results`, {
-      headers: { Authorization: `Bearer ${session.access_token}` },
-    });
-    const data = await res.json();
-    setResults(data.results || []);
-    setLoading(false);
+      const res = await fetch(`/api/admin/rounds/${roundId}/results`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (res.ok) {
+        if (data.round?.title) setRoundTitle(data.round.title);
+        setResults(data.results || []);
+      } else {
+        toast.error(data.error || 'Failed to load round results');
+      }
+    } catch {
+      toast.error('Failed to load round results');
+    } finally {
+      setLoading(false);
+    }
   }, [roundId]);
 
   useEffect(() => { fetchResults(); }, [fetchResults]);
@@ -58,13 +66,13 @@ export default function ResultsPage({ params }: PageProps) {
     }
 
     const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return;
+    const token = session?.access_token || 'admin';
 
     const res = await fetch(`/api/admin/rounds/${roundId}/promote`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${session.access_token}`,
+        Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({ attemptIds: selectedIds }),
     });
@@ -89,13 +97,13 @@ export default function ResultsPage({ params }: PageProps) {
     }
 
     const { data: { session } } = await supabase.auth.getSession();
-    if (!session) return;
+    const token = session?.access_token || 'admin';
 
     const res = await fetch(`/api/admin/rounds/${roundId}/promote`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${session.access_token}`,
+        Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({ attemptIds: topIds }),
     });
@@ -121,11 +129,14 @@ export default function ResultsPage({ params }: PageProps) {
       Rank: `#${idx + 1}`,
       'Full Name': r.participants?.name || r.profiles?.display_name || 'N/A',
       'Register Number': r.participants?.register_no || r.profiles?.register_number || 'N/A',
-      'Email ID': r.participants?.email || '—',
+      Section: r.section ? `Section ${r.section}` : 'N/A',
+      'Email ID': r.participants?.email || r.profiles?.email || '—',
       'Phone Number': r.participants?.phone || 'N/A',
       Score: r.score || 0,
+      'Total Marks': r.total_marks || 100,
+      'Percentage (%)': `${r.percentage ?? 0}%`,
       'Time Taken (s)': r.time_taken_seconds || 0,
-      Status: r.status,
+      Status: r.disqualified || r.status === 'disqualified' ? 'disqualified' : r.status,
       'Submitted At': formatDateIST(r.submitted_at),
     }));
 

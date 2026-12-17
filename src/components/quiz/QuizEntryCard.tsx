@@ -57,7 +57,17 @@ export default function QuizEntryCard() {
     });
     if (secMatch) return secMatch;
 
-    // 2. Demo or Sample round
+    // 2. Live Emergency Test open to ALL sections (no conflicting SECTION X)
+    const emergencyMatch = rounds.find((r) => {
+      const t = (r.title + ' ' + (r.description || '')).toUpperCase();
+      const hasConflictingSec = ['A', 'B', 'C', 'D'].some(
+        (s) => s !== targetSec && (t.includes(`SECTION ${s}`) || t.includes(`SEC ${s}`))
+      );
+      return !hasConflictingSec && (t.includes('EMERGENCY') || t.includes('[EMERGENCY_TEST]'));
+    });
+    if (emergencyMatch) return emergencyMatch;
+
+    // 3. Demo or Sample round
     const demoMatch = rounds.find((r) => {
       const t = (r.title + ' ' + (r.description || '')).toLowerCase();
       return t.includes('demo') || t.includes('sample');

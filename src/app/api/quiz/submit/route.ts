@@ -55,18 +55,30 @@ export async function POST(req: NextRequest) {
     });
 
     let totalScore = 0;
+    let totalPossibleMarks = 0;
 
     // 4. Calculate score on exam questions using 3-Stage Smart Engineering Evaluation
-    examQuestions.forEach((q) => {
+    for (const q of examQuestions) {
+      const qMarks = Number(q.marks || 1);
+      totalPossibleMarks += qMarks;
       const userSel = responseMap.get(q.id);
       if (userSel !== undefined && userSel !== null && userSel.trim() !== '') {
         const evalResult = evaluateAnswerDetailed(q, userSel);
+        const awarded = evalResult.isCorrect ? qMarks : 0;
         if (evalResult.isCorrect) {
-          totalScore += Number(q.marks || 1);
+          totalScore += qMarks;
         }
-        // Negative marks entirely removed: wrong answers receive 0 marks without penalty
+        // Persist per-question grading so analytics & round closing are accurate
+        await supabaseAdmin
+          .from('responses')
+          .update({
+            is_correct: evalResult.isCorrect,
+            marks_awarded: awarded,
+          })
+          .eq('attempt_id', attempt_id)
+          .eq('question_id', q.id);
       }
-    });
+    }
 
     // Final score cannot be negative
     totalScore = Math.max(0, Math.round(totalScore * 100) / 100);
@@ -78,9 +90,10 @@ export async function POST(req: NextRequest) {
     const { error: updateErr } = await supabaseAdmin
       .from('attempts')
       .update({
-        status: 'submitted',
+        status: isDisqualified ? 'disqualified' : 'submitted',
         submitted_at: new Date().toISOString(),
         score: totalScore,
+        total_marks: totalPossibleMarks,
         disqualified: isDisqualified,
         disqualification_reason: disqReason,
       })

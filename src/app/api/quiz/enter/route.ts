@@ -101,30 +101,42 @@ export async function POST(req: NextRequest) {
           targetRound = sectionMatch;
           roundIdToUse = targetRound.id;
         } else {
-          // If another section or a general test is live (e.g. Test 1, Test 2), find the corresponding round for this student's section!
-          const activeTestNum = liveRounds.reduce((foundNum, r) => {
-            if (foundNum) return foundNum;
-            const m = r.title?.match(/Test\s+(\d+)/i);
-            return m ? parseInt(m[1], 10) : null;
-          }, null as number | null);
+          // 2. Check for a live Emergency Test or general all-section live round (no conflicting SECTION X)
+          const generalLiveMatch = liveRounds.find((r) => {
+            const t = (r.title + ' ' + (r.description || '')).toUpperCase();
+            const hasConflictingSec = ['A', 'B', 'C', 'D'].some(
+              (s) => s !== studentSection && (t.includes(`SECTION ${s}`) || t.includes(`SEC ${s}`))
+            );
+            return !hasConflictingSec;
+          });
 
-          if (activeTestNum) {
-            // Find the matching round for this exact test number and student's section
-            const { data: matchedTestRound } = await supabaseAdmin
-              .from('rounds')
-              .select('id, status, title, description, randomize_questions, show_results, round_number')
-              .ilike('title', `Test ${activeTestNum} — Section ${studentSection}%`)
-              .maybeSingle();
+          if (generalLiveMatch) {
+            targetRound = generalLiveMatch;
+            roundIdToUse = targetRound.id;
+          } else {
+            // 3. If another section's Test N is live, find the corresponding round for this student's section
+            const activeTestNum = liveRounds.reduce((foundNum, r) => {
+              if (foundNum) return foundNum;
+              const m = r.title?.match(/Test\s+(\d+)/i);
+              return m ? parseInt(m[1], 10) : null;
+            }, null as number | null);
 
-            if (matchedTestRound) {
-              targetRound = matchedTestRound;
-              roundIdToUse = targetRound.id;
-              // Ensure it's live
-              if (matchedTestRound.status !== 'live') {
-                await supabaseAdmin
-                  .from('rounds')
-                  .update({ status: 'live' })
-                  .eq('id', matchedTestRound.id);
+            if (activeTestNum) {
+              const { data: matchedTestRound } = await supabaseAdmin
+                .from('rounds')
+                .select('id, status, title, description, randomize_questions, show_results, round_number')
+                .ilike('title', `Test ${activeTestNum} — Section ${studentSection}%`)
+                .maybeSingle();
+
+              if (matchedTestRound) {
+                targetRound = matchedTestRound;
+                roundIdToUse = targetRound.id;
+                if (matchedTestRound.status !== 'live') {
+                  await supabaseAdmin
+                    .from('rounds')
+                    .update({ status: 'live' })
+                    .eq('id', matchedTestRound.id);
+                }
               }
             }
           }
@@ -265,7 +277,7 @@ export async function POST(req: NextRequest) {
     // 4. Fetch question IDs for this round
     let { data: questions } = await supabaseAdmin
       .from('questions')
-      .select('id, order_index, subject_name, category')
+      .select('id, order_index, subject_name, category, marks')
       .eq('round_id', roundIdToUse)
       .order('order_index', { ascending: true });
 
@@ -273,7 +285,7 @@ export async function POST(req: NextRequest) {
     if (!questions || questions.length === 0) {
       const { data: allAvailableQs } = await supabaseAdmin
         .from('questions')
-        .select('id, order_index, subject_name, category')
+        .select('id, order_index, subject_name, category, marks')
         .limit(200);
 
       if (allAvailableQs && allAvailableQs.length >= 50) {
@@ -298,7 +310,7 @@ export async function POST(req: NextRequest) {
         const { data: seededQs } = await supabaseAdmin
           .from('questions')
           .insert(seedPayloads)
-          .select('id, order_index, subject_name, category');
+          .select('id, order_index, subject_name, category, marks');
 
         questions = seededQs || [];
       }
@@ -351,6 +363,12 @@ export async function POST(req: NextRequest) {
       questionOrderIds = shuffleArray(questionOrderIds);
     }
 
+    // Calculate total marks for selected questions
+    const selectedIdSet = new Set(questionOrderIds);
+    const totalMarks = rawQuestions
+      .filter((q) => selectedIdSet.has(q.id))
+      .reduce((sum, q) => sum + Number((q as any).marks || 2), 0);
+
     // 5. Create new attempt
     const { data: newAttempt, error: attemptErr } = await supabaseAdmin
       .from('attempts')
@@ -358,6 +376,7 @@ export async function POST(req: NextRequest) {
         participant_id: participantId,
         round_id: roundIdToUse,
         status: 'in_progress',
+        total_marks: totalMarks,
         question_order: questionOrderIds,
         started_at: new Date().toISOString(),
       })

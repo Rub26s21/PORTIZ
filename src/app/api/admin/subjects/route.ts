@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireAdmin, isAuthError } from '@/lib/auth-helpers';
 import { supabaseAdmin } from '@/lib/supabase/server';
 
 export const CANONICAL_SUBJECTS = [
@@ -20,7 +21,12 @@ export const CANONICAL_SUBJECTS = [
   { name: 'VLSI Design', code: 'VLSI316', defaultCount: 100 },
 ];
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const auth = await requireAdmin(req);
+  if (isAuthError(auth)) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+
   try {
     // 1. Fetch subjects from `subjects` table
     const { data: dbSubjects } = await supabaseAdmin
@@ -83,6 +89,11 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin(req);
+  if (isAuthError(auth)) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+
   try {
     const body = await req.json();
     const { name, code, description } = body;

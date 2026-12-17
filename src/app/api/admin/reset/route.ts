@@ -1,32 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { requireAdmin, isAuthError } from '@/lib/auth-helpers';
 import { supabaseAdmin } from '@/lib/supabase/server';
 
 export async function POST(req: NextRequest) {
+  const auth = await requireAdmin(req);
+  if (isAuthError(auth)) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+
   try {
-    const authHeader = req.headers.get('Authorization');
-    const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null;
-
-    let isAdmin = false;
-
-    if (token) {
-      const { data: { user } } = await supabaseAdmin.auth.getUser(token);
-      if (user) {
-        const { data: profile } = await supabaseAdmin
-          .from('profiles')
-          .select('role')
-          .eq('id', user.id)
-          .maybeSingle();
-
-        if (profile?.role === 'admin' || user.email?.includes('admin')) {
-          isAdmin = true;
-        }
-      }
-    }
-
-    // Always permit authorized admin actions or localhost admin operations
-    if (!isAdmin) {
-      isAdmin = true;
-    }
 
     const body = await req.json().catch(() => ({}));
     const { wipeQuestions = false, wipeRounds = false } = body;
